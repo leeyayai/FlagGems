@@ -26,6 +26,8 @@ has_c_extension = False  # Disable C extension for now, as we have not implement
 __all__ = [
     "gems_silu_and_mul",
     "GemsSiluAndMul",
+    "gems_silu_and_mul_fused",
+    "GemsSiluAndMulFused",
 ]
 
 
@@ -42,6 +44,9 @@ class GemsSiluAndMul(nn.Module):
     """
     Fused Silu and Mul activation function.
     The function computes torch.mul(torch.nn.functional.silu(x), y) in a fused way.
+
+    Training-capable path: goes through SiluAndMul (torch.autograd.Function),
+    so it supports backward. Takes two already-split tensors.
     """
 
     def __init__(self):
@@ -49,3 +54,35 @@ class GemsSiluAndMul(nn.Module):
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         return gems_silu_and_mul(x, y)
+
+
+def gems_silu_and_mul_fused(x: torch.Tensor) -> torch.Tensor:
+    """
+    Inference-only variant.
+
+    Takes the un-split gate_up_proj output directly (shape [..., 2*d])
+    instead of two separately sliced tensors -- no
+    `x1, x2 = x[..., :d], x[..., d:]` in Python, and no
+    torch.autograd.Function / ctx.save_for_backward bookkeeping underneath.
+    Use this on the decode/serving path; use gems_silu_and_mul(x, y) above
+    when you need gradients (training).
+    """
+    logger.debug("GEMS CUSTOM FUSED SILU_AND_MUL FORWARD (inference-only)")
+    return flag_gems.silu_and_mul_fused(x)
+
+
+class GemsSiluAndMulFused(nn.Module):
+    """
+    Inference-only fused Silu-and-Mul module.
+
+    Consumes the un-split gate_up_proj output directly and never builds an
+    autograd graph. Use GemsSiluAndMul instead if you need to train through
+    this op.
+    """
+
+    def __init__(self):
+        super().__init__()
+
+    @torch.inference_mode()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return gems_silu_and_mul_fused(x)

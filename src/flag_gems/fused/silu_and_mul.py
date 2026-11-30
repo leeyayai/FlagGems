@@ -46,6 +46,13 @@ def silu_and_mul_grad_kernel(x, y, dgrad):
 
 
 class SiluAndMul(torch.autograd.Function):
+    """
+    Training-capable path: builds an autograd graph via ctx.save_for_backward,
+    so A and B stay referenced for backward(). Takes two already-split tensors.
+    Use silu_and_mul_fused(x) below for inference instead -- it skips all of
+    this bookkeeping.
+    """
+
     @staticmethod
     def forward(ctx, A, B):
         ctx.save_for_backward(A, B)
@@ -67,3 +74,81 @@ def silu_and_mul_out(A, B, out):
     logger.debug("GEMS SILU AND MUL OUT")
     silu_and_mul_kernel(A, B, out0=out)
     return out
+
+
+# --------------------------------------------------------------------------
+# Inference-only fused path.
+#
+# The two problems this replaces:
+#   1. Python-level `x1, x2 = x[..., :d], x[..., d:]` before calling a
+#      2-input kernel: that's an extra slice + two separately-strided base
+#      pointers. The kernel below reads gate/up directly out of the single
+#      contiguous [..., 2*d] gate_up_proj output in one launch instead.
+#   2. torch.autograd.Function / ctx.save_for_backward: unnecessary for
+#      decode/serving, where no backward pass happens. This path is a plain
+#      function, so no graph is built and no extra tensor references are
+#      kept alive.
+# --------------------------------------------------------------------------
+
+
+@triton.jit
+def _fused_silu_and_mul_kernel(
+    x_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_out_row,
+    d,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    offs = col_block * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs < d
+
+    row_x_ptr = x_ptr + row * stride_x_row
+    # gate = first d elements of the row, up = next d elements -- both read
+    # straight out of the fused gate_up_proj output, no separate tensors.
+    gate = tl.load(row_x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(row_x_ptr + d + offs, mask=mask, other=0.0).to(tl.float32)
+
+    silu = gate / (1.0 + tl.exp(-gate))
+    result = silu * up
+
+    row_out_ptr = out_ptr + row * stride_out_row
+    tl.store(row_out_ptr + offs, result.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def silu_and_mul_fused(x: torch.Tensor, block_d: int = 1024) -> torch.Tensor:
+    """
+    Inference-only silu(gate) * up on the un-split gate_up_proj output.
+
+    Args:
+        x: tensor of shape [..., 2*d], contiguous in the last dimension
+           (the direct output of a fused gate_up linear layer).
+        block_d: Triton block size along d. Tune per hardware; prefer a
+           value that divides d evenly for coalesced, vectorized access.
+
+    Returns:
+        tensor of shape [..., d]
+    """
+    logger.debug("GEMS FUSED SILU AND MUL FORWARD (inference-only)")
+    assert x.shape[-1] % 2 == 0, "last dim of x must be even (gate/up concatenated)"
+    d = x.shape[-1] // 2
+
+    x_flat = x.reshape(-1, 2 * d)
+    assert x_flat.is_contiguous(), "x must be contiguous along the last dimension"
+
+    num_rows = x_flat.shape[0]
+    out = torch.empty((num_rows, d), dtype=x.dtype, device=x.device)
+
+    grid = (num_rows, triton.cdiv(d, block_d))
+    _fused_silu_and_mul_kernel[grid](
+        x_flat,
+        out,
+        x_flat.stride(0),
+        out.stride(0),
+        d,
+        BLOCK_D=block_d,
+    )
+
+    return out.reshape(*x.shape[:-1], d)

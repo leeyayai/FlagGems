@@ -64,3 +64,12 @@ def test_silu_and_mul_out(shape, dtype):
 
     assert ret is out
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+def test_silu_and_mul_fused_export():
+    inp = torch.randn((2, 64), device=flag_gems.device)
+    expected = torch.nn.functional.silu(inp[:, :32]) * inp[:, 32:]
+
+    result = flag_gems.silu_and_mul_fused(inp)
+
+    torch.testing.assert_close(result, expected)

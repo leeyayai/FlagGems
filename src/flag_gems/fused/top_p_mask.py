@@ -82,7 +82,13 @@ def _top_p_mask_kernel(
         else:
             hi = mid
 
-    tau = lo
+    tau = float("inf")
+    for start in range(0, V, BLOCK_V):
+        offs = start + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+        boundary_x = tl.where(mask & (x >= lo) & (x > -1e30), x, float("inf"))
+        tau = tl.minimum(tau, tl.min(boundary_x, axis=0))
 
     # Pass 3: stable tie-breaking at boundary tau and in-place masking
     mass_gt = 0.0

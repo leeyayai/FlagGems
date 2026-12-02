@@ -42,46 +42,104 @@ def _top_p_mask_kernel(
     if p >= 1.0:
         return
 
-    # Pass 1: compute max logit (m), min finite logit (min_x), and sum_exp (z)
+    # Pass 1: 1-pass online max logit (m), min finite logit (min_x), and sum_exp (z)
     m = -float("inf")
     min_x = float("inf")
-    for start in range(0, V, BLOCK_V):
-        offs = start + tl.arange(0, BLOCK_V)
-        mask = offs < V
-        x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
-        m = tl.maximum(m, tl.max(x, axis=0))
-        valid_x = tl.where(mask & (x > -1e30), x, float("inf"))
-        min_x = tl.minimum(min_x, tl.min(valid_x, axis=0))
-
-    if m == -float("inf"):
-        return
-
     z = 0.0
     for start in range(0, V, BLOCK_V):
         offs = start + tl.arange(0, BLOCK_V)
         mask = offs < V
         x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
-        z += tl.sum(tl.where(mask & (x > -1e30), tl.exp(x - m), 0.0), axis=0)
+        valid = mask & (x > -1e30)
+        blk_max = tl.max(tl.where(valid, x, -float("inf")), axis=0)
+        blk_min = tl.min(tl.where(valid, x, float("inf")), axis=0)
+        m_new = tl.maximum(m, blk_max)
+        scale = tl.where(m > -1e30, tl.exp(m - m_new), 0.0)
+        blk_exp = tl.where(valid, tl.exp(x - m_new), 0.0)
+        z = z * scale + tl.sum(blk_exp, axis=0)
+        m = m_new
+        min_x = tl.minimum(min_x, blk_min)
+
+    if m == -float("inf"):
+        return
 
     target_mass = p * z
 
-    # Pass 2: binary search for probability mass boundary threshold tau in [min_x, m]
+    # Pass 2: fixed-round 7-pivot (8-ary) search in [min_x, m]
+    # 8 fixed rounds = 8^8 = 2^24 resolution (matches 24-round binary search, 3x fewer scans)
     lo = min_x
     hi = m
     for _ in range(NUM_ITERS):
-        mid = 0.5 * (lo + hi)
-        mass = 0.0
+        step = (hi - lo) * 0.125
+        t1 = lo + 1.0 * step
+        t2 = lo + 2.0 * step
+        t3 = lo + 3.0 * step
+        t4 = lo + 4.0 * step
+        t5 = lo + 5.0 * step
+        t6 = lo + 6.0 * step
+        t7 = lo + 7.0 * step
+
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        s4 = 0.0
+        s5 = 0.0
+        s6 = 0.0
+        s7 = 0.0
         for start in range(0, V, BLOCK_V):
             offs = start + tl.arange(0, BLOCK_V)
             mask = offs < V
             x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
-            cond = mask & (x >= mid) & (x > -1e30)
-            mass += tl.sum(tl.where(cond, tl.exp(x - m), 0.0), axis=0)
-        if mass >= target_mass:
-            lo = mid
-        else:
-            hi = mid
+            valid = mask & (x > -1e30)
+            w = tl.where(valid, tl.exp(x - m), 0.0)
+            s1 += tl.sum(tl.where(x >= t1, w, 0.0), axis=0)
+            s2 += tl.sum(tl.where(x >= t2, w, 0.0), axis=0)
+            s3 += tl.sum(tl.where(x >= t3, w, 0.0), axis=0)
+            s4 += tl.sum(tl.where(x >= t4, w, 0.0), axis=0)
+            s5 += tl.sum(tl.where(x >= t5, w, 0.0), axis=0)
+            s6 += tl.sum(tl.where(x >= t6, w, 0.0), axis=0)
+            s7 += tl.sum(tl.where(x >= t7, w, 0.0), axis=0)
 
+        lo = tl.where(
+            s7 >= target_mass, t7,
+            tl.where(
+                s6 >= target_mass, t6,
+                tl.where(
+                    s5 >= target_mass, t5,
+                    tl.where(
+                        s4 >= target_mass, t4,
+                        tl.where(
+                            s3 >= target_mass, t3,
+                            tl.where(
+                                s2 >= target_mass, t2,
+                                tl.where(s1 >= target_mass, t1, lo),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        hi = tl.where(
+            s7 >= target_mass, hi,
+            tl.where(
+                s6 >= target_mass, t7,
+                tl.where(
+                    s5 >= target_mass, t6,
+                    tl.where(
+                        s4 >= target_mass, t5,
+                        tl.where(
+                            s3 >= target_mass, t4,
+                            tl.where(
+                                s2 >= target_mass, t3,
+                                tl.where(s1 >= target_mass, t2, t1),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+    # Snap lo to actual smallest valid logit >= lo (bcc636d exact boundary alignment)
     tau = float("inf")
     for start in range(0, V, BLOCK_V):
         offs = start + tl.arange(0, BLOCK_V)
@@ -130,7 +188,7 @@ def top_p_mask_(
     logits: torch.Tensor,
     p: torch.Tensor,
     block_v: int = 4096,
-    num_iters: int = 24,
+    num_iters: int = 8,
 ) -> torch.Tensor:
     """In-place sort-free top-p masking on 2D logits [batch, vocab_size]."""
     logger.debug("GEMS TOP_P_MASK_")

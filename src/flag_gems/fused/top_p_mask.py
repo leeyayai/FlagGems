@@ -27,13 +27,190 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit
-def _top_p_mask_kernel(
+def _top_p_stats_chunk_kernel(
     logits_ptr,
     p_ptr,
     stride_row,
     V,
+    max_buf_ptr,
+    min_buf_ptr,
+    sumexp_buf_ptr,
     BLOCK_V: tl.constexpr,
-    NUM_ITERS: tl.constexpr,
+):
+    row = ext.program_id(0)
+    chunk = ext.program_id(1)
+    n_chunks = tl.num_programs(1)
+
+    p = tl.load(p_ptr + row).to(tl.float32)
+    if p >= 1.0:
+        return
+
+    offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = offs < V
+    row_ptr = logits_ptr + row * stride_row
+    x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+
+    valid = mask & (x > -1e30)
+    has_valid = tl.max(valid.to(tl.int32), axis=0) > 0
+    m_c = tl.where(has_valid, tl.max(tl.where(valid, x, -float("inf")), axis=0), -float("inf"))
+    min_c = tl.where(has_valid, tl.min(tl.where(valid, x, float("inf")), axis=0), float("inf"))
+    sumexp_c = tl.sum(tl.where(valid, tl.exp(x - tl.where(has_valid, m_c, 0.0)), 0.0), axis=0)
+
+    idx = row * n_chunks + chunk
+    tl.store(max_buf_ptr + idx, m_c)
+    tl.store(min_buf_ptr + idx, min_c)
+    tl.store(sumexp_buf_ptr + idx, sumexp_c)
+
+
+@libentry()
+@triton.jit
+def _top_p_stats_combine_kernel(
+    p_ptr,
+    max_buf_ptr,
+    min_buf_ptr,
+    sumexp_buf_ptr,
+    n_chunks,
+    m_out_ptr,
+    lo_out_ptr,
+    hi_out_ptr,
+    target_mass_out_ptr,
+    BLOCK_C: tl.constexpr,
+):
+    row = ext.program_id(0)
+    p = tl.load(p_ptr + row).to(tl.float32)
+    if p >= 1.0:
+        return
+
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < n_chunks
+    base = row * n_chunks
+
+    local_max = tl.load(max_buf_ptr + base + offs, mask=mask, other=-float("inf"))
+    local_min = tl.load(min_buf_ptr + base + offs, mask=mask, other=float("inf"))
+    local_sumexp = tl.load(sumexp_buf_ptr + base + offs, mask=mask, other=0.0)
+
+    m = tl.max(local_max, axis=0)
+    min_x = tl.min(local_min, axis=0)
+    m_safe = tl.where(m > -1e30, m, 0.0)
+    valid_c = mask & (local_max > -1e30)
+    z = tl.sum(tl.where(valid_c, local_sumexp * tl.exp(local_max - m_safe), 0.0), axis=0)
+
+    tl.store(m_out_ptr + row, m)
+    tl.store(lo_out_ptr + row, min_x)
+    tl.store(hi_out_ptr + row, m)
+    tl.store(target_mass_out_ptr + row, p * z)
+
+
+@libentry()
+@triton.jit
+def _top_p_mass3_chunk_kernel(
+    logits_ptr,
+    p_ptr,
+    stride_row,
+    V,
+    m_ptr,
+    lo_ptr,
+    hi_ptr,
+    mass_buf_ptr,  # [B, 3, n_chunks]
+    BLOCK_V: tl.constexpr,
+):
+    row = ext.program_id(0)
+    chunk = ext.program_id(1)
+    n_chunks = tl.num_programs(1)
+
+    p = tl.load(p_ptr + row).to(tl.float32)
+    if p >= 1.0:
+        return
+
+    m = tl.load(m_ptr + row)
+    if m <= -1e30:
+        return
+
+    lo = tl.load(lo_ptr + row)
+    hi = tl.load(hi_ptr + row)
+    step = (hi - lo) * 0.25
+    t1 = lo + step
+    t2 = lo + 2.0 * step
+    t3 = lo + 3.0 * step
+
+    offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = offs < V
+    row_ptr = logits_ptr + row * stride_row
+    x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+
+    valid = mask & (x > -1e30)
+    w = tl.where(valid, tl.exp(x - m), 0.0)
+    s1 = tl.sum(tl.where(x >= t1, w, 0.0), axis=0)
+    s2 = tl.sum(tl.where(x >= t2, w, 0.0), axis=0)
+    s3 = tl.sum(tl.where(x >= t3, w, 0.0), axis=0)
+
+    base = row * 3 * n_chunks
+    tl.store(mass_buf_ptr + base + chunk, s1)
+    tl.store(mass_buf_ptr + base + n_chunks + chunk, s2)
+    tl.store(mass_buf_ptr + base + 2 * n_chunks + chunk, s3)
+
+
+@libentry()
+@triton.jit
+def _top_p_quad_combine_kernel(
+    p_ptr,
+    m_ptr,
+    mass_buf_ptr,
+    n_chunks,
+    target_mass_ptr,
+    lo_ptr,
+    hi_ptr,
+    BLOCK_C: tl.constexpr,
+):
+    row = ext.program_id(0)
+    p = tl.load(p_ptr + row).to(tl.float32)
+    if p >= 1.0:
+        return
+
+    m = tl.load(m_ptr + row)
+    if m <= -1e30:
+        return
+
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < n_chunks
+    base = row * 3 * n_chunks
+
+    s1 = tl.sum(tl.load(mass_buf_ptr + base + offs, mask=mask, other=0.0), axis=0)
+    s2 = tl.sum(tl.load(mass_buf_ptr + base + n_chunks + offs, mask=mask, other=0.0), axis=0)
+    s3 = tl.sum(tl.load(mass_buf_ptr + base + 2 * n_chunks + offs, mask=mask, other=0.0), axis=0)
+
+    target_mass = tl.load(target_mass_ptr + row)
+    lo = tl.load(lo_ptr + row)
+    hi = tl.load(hi_ptr + row)
+    step = (hi - lo) * 0.25
+    t1 = lo + step
+    t2 = lo + 2.0 * step
+    t3 = lo + 3.0 * step
+
+    new_lo = tl.where(
+        s3 >= target_mass, t3,
+        tl.where(s2 >= target_mass, t2, tl.where(s1 >= target_mass, t1, lo)),
+    )
+    new_hi = tl.where(
+        s3 >= target_mass, hi,
+        tl.where(s2 >= target_mass, t3, tl.where(s1 >= target_mass, t2, t1)),
+    )
+
+    tl.store(lo_ptr + row, new_lo)
+    tl.store(hi_ptr + row, new_hi)
+
+
+@libentry()
+@triton.jit
+def _top_p_finalize_kernel(
+    logits_ptr,
+    p_ptr,
+    stride_row,
+    V,
+    m_ptr,
+    lo_ptr,
+    target_mass_ptr,
+    BLOCK_V: tl.constexpr,
 ):
     row = ext.program_id(0)
     row_ptr = logits_ptr + row * stride_row
@@ -42,102 +219,12 @@ def _top_p_mask_kernel(
     if p >= 1.0:
         return
 
-    # Pass 1: 1-pass online max logit (m), min finite logit (min_x), and sum_exp (z)
-    m = -float("inf")
-    min_x = float("inf")
-    z = 0.0
-    for start in range(0, V, BLOCK_V):
-        offs = start + tl.arange(0, BLOCK_V)
-        mask = offs < V
-        x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
-        valid = mask & (x > -1e30)
-        blk_max = tl.max(tl.where(valid, x, -float("inf")), axis=0)
-        blk_min = tl.min(tl.where(valid, x, float("inf")), axis=0)
-        m_new = tl.maximum(m, blk_max)
-        scale = tl.where(m > -1e30, tl.exp(m - m_new), 0.0)
-        blk_exp = tl.where(valid, tl.exp(x - m_new), 0.0)
-        z = z * scale + tl.sum(blk_exp, axis=0)
-        m = m_new
-        min_x = tl.minimum(min_x, blk_min)
-
-    if m == -float("inf"):
+    m = tl.load(m_ptr + row)
+    if m <= -1e30:
         return
 
-    target_mass = p * z
-
-    # Pass 2: fixed-round 7-pivot (8-ary) search in [min_x, m]
-    # 8 fixed rounds = 8^8 = 2^24 resolution (matches 24-round binary search, 3x fewer scans)
-    lo = min_x
-    hi = m
-    for _ in range(NUM_ITERS):
-        step = (hi - lo) * 0.125
-        t1 = lo + 1.0 * step
-        t2 = lo + 2.0 * step
-        t3 = lo + 3.0 * step
-        t4 = lo + 4.0 * step
-        t5 = lo + 5.0 * step
-        t6 = lo + 6.0 * step
-        t7 = lo + 7.0 * step
-
-        s1 = 0.0
-        s2 = 0.0
-        s3 = 0.0
-        s4 = 0.0
-        s5 = 0.0
-        s6 = 0.0
-        s7 = 0.0
-        for start in range(0, V, BLOCK_V):
-            offs = start + tl.arange(0, BLOCK_V)
-            mask = offs < V
-            x = tl.load(row_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
-            valid = mask & (x > -1e30)
-            w = tl.where(valid, tl.exp(x - m), 0.0)
-            s1 += tl.sum(tl.where(x >= t1, w, 0.0), axis=0)
-            s2 += tl.sum(tl.where(x >= t2, w, 0.0), axis=0)
-            s3 += tl.sum(tl.where(x >= t3, w, 0.0), axis=0)
-            s4 += tl.sum(tl.where(x >= t4, w, 0.0), axis=0)
-            s5 += tl.sum(tl.where(x >= t5, w, 0.0), axis=0)
-            s6 += tl.sum(tl.where(x >= t6, w, 0.0), axis=0)
-            s7 += tl.sum(tl.where(x >= t7, w, 0.0), axis=0)
-
-        lo = tl.where(
-            s7 >= target_mass, t7,
-            tl.where(
-                s6 >= target_mass, t6,
-                tl.where(
-                    s5 >= target_mass, t5,
-                    tl.where(
-                        s4 >= target_mass, t4,
-                        tl.where(
-                            s3 >= target_mass, t3,
-                            tl.where(
-                                s2 >= target_mass, t2,
-                                tl.where(s1 >= target_mass, t1, lo),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-        )
-        hi = tl.where(
-            s7 >= target_mass, hi,
-            tl.where(
-                s6 >= target_mass, t7,
-                tl.where(
-                    s5 >= target_mass, t6,
-                    tl.where(
-                        s4 >= target_mass, t5,
-                        tl.where(
-                            s3 >= target_mass, t4,
-                            tl.where(
-                                s2 >= target_mass, t3,
-                                tl.where(s1 >= target_mass, t2, t1),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-        )
+    lo = tl.load(lo_ptr + row)
+    target_mass = tl.load(target_mass_ptr + row)
 
     # Snap lo to actual smallest valid logit >= lo (bcc636d exact boundary alignment)
     tau = float("inf")
@@ -148,7 +235,7 @@ def _top_p_mask_kernel(
         boundary_x = tl.where(mask & (x >= lo) & (x > -1e30), x, float("inf"))
         tau = tl.minimum(tau, tl.min(boundary_x, axis=0))
 
-    # Pass 3: stable tie-breaking at boundary tau and in-place masking
+    # Stable tie-breaking at boundary tau and in-place masking
     mass_gt = 0.0
     for start in range(0, V, BLOCK_V):
         offs = start + tl.arange(0, BLOCK_V)
@@ -188,9 +275,13 @@ def top_p_mask_(
     logits: torch.Tensor,
     p: torch.Tensor,
     block_v: int = 4096,
-    num_iters: int = 8,
+    num_iters: int = 12,
 ) -> torch.Tensor:
-    """In-place sort-free top-p masking on 2D logits [batch, vocab_size]."""
+    """In-place sort-free top-p masking on 2D logits [batch, vocab_size].
+
+    Uses chunk-parallel 1-pass stats + fixed 12-round 4-ary (3-pivot) search
+    (4^12 = 2^24 resolution) + exact bcc636d tie-break finalize.
+    """
     logger.debug("GEMS TOP_P_MASK_")
     assert logits.ndim == 2, f"Expected 2D logits, got {logits.shape}"
     B, V = logits.shape
@@ -199,14 +290,78 @@ def top_p_mask_(
     assert p.shape == (B,), f"Expected p shape ({B},), got {p.shape}"
     p = p.contiguous()
 
-    with torch_device_fn.device(logits.device):
-        _top_p_mask_kernel[(B,)](
+    n_chunks = triton.cdiv(V, block_v)
+    BLOCK_C = triton.next_power_of_2(n_chunks)
+    dev = logits.device
+    stride_row = logits.stride(0)
+
+    max_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
+    min_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
+    sumexp_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
+    m_out = torch.empty((B,), dtype=torch.float32, device=dev)
+    lo_out = torch.empty((B,), dtype=torch.float32, device=dev)
+    hi_out = torch.empty((B,), dtype=torch.float32, device=dev)
+    target_mass_out = torch.empty((B,), dtype=torch.float32, device=dev)
+    mass_buf = torch.empty((B, 3, n_chunks), dtype=torch.float32, device=dev)
+
+    with torch_device_fn.device(dev):
+        _top_p_stats_chunk_kernel[(B, n_chunks)](
             logits,
             p,
-            logits.stride(0),
+            stride_row,
             V,
+            max_buf,
+            min_buf,
+            sumexp_buf,
             BLOCK_V=block_v,
-            NUM_ITERS=num_iters,
+            num_warps=4,
+        )
+        _top_p_stats_combine_kernel[(B,)](
+            p,
+            max_buf,
+            min_buf,
+            sumexp_buf,
+            n_chunks,
+            m_out,
+            lo_out,
+            hi_out,
+            target_mass_out,
+            BLOCK_C=BLOCK_C,
+            num_warps=4,
+        )
+        for _ in range(num_iters):
+            _top_p_mass3_chunk_kernel[(B, n_chunks)](
+                logits,
+                p,
+                stride_row,
+                V,
+                m_out,
+                lo_out,
+                hi_out,
+                mass_buf,
+                BLOCK_V=block_v,
+                num_warps=4,
+            )
+            _top_p_quad_combine_kernel[(B,)](
+                p,
+                m_out,
+                mass_buf,
+                n_chunks,
+                target_mass_out,
+                lo_out,
+                hi_out,
+                BLOCK_C=BLOCK_C,
+                num_warps=4,
+            )
+        _top_p_finalize_kernel[(B,)](
+            logits,
+            p,
+            stride_row,
+            V,
+            m_out,
+            lo_out,
+            target_mass_out,
+            BLOCK_V=block_v,
             num_warps=8,
         )
     return logits

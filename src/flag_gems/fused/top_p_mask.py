@@ -489,9 +489,8 @@ def _top_p_gt_eq_combine_kernel(
     rem = tl.maximum(target_mass - mass_gt, 0.0)
     w_eq = tl.exp(tau - m)
     keep_eq_total = tl.maximum(tl.ceil(rem / tl.maximum(w_eq, 1e-38)).to(tl.int32), 0)
-    if p <= 0.0:
-        tau = m
-        keep_eq_total = 1
+    tau = tl.where(p <= 0.0, m, tau)
+    keep_eq_total = tl.where(p <= 0.0, 1, keep_eq_total)
 
     tl.store(keep_eq_total_ptr + row, keep_eq_total)
     tl.store(tau_out_ptr + row, tau)
@@ -525,24 +524,18 @@ def _top_p_gumbel_chunk_kernel(
     mask = offs < V
     x = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=-float("inf")).to(tl.float32)
 
-    if p >= 1.0:
-        # Still compute m_safe for p>=1.0? No, if p>=1.0 m wasn't computed; use x directly.
-        pass_keep = mask & (x > -1e30)
-        m_ref = 0.0
-    else:
-        if m <= -1e30:
-            tl.store(chunk_max_g_ptr + row * n_chunks + chunk, -float("inf"))
-            tl.store(chunk_max_id_ptr + row * n_chunks + chunk, 0)
-            return
-        tau = tl.load(tau_ptr + row)
-        eq_off = tl.load(eq_prefix_buf_ptr + row * n_chunks + chunk)
-        keep_eq_total = tl.load(keep_eq_total_ptr + row)
+    use_all = p >= 1.0
+    all_masked = (~use_all) & (m <= -1e30)
+    tau = tl.load(tau_ptr + row)
+    eq_off = tl.load(eq_prefix_buf_ptr + row * n_chunks + chunk)
+    keep_eq_total = tl.load(keep_eq_total_ptr + row)
 
-        is_gt = mask & (x > tau)
-        is_eq = mask & (x == tau) & (x > -1e30)
-        eq_rank = eq_off + tl.cumsum(is_eq.to(tl.int32), axis=0)
-        pass_keep = is_gt | (is_eq & (eq_rank <= keep_eq_total))
-        m_ref = m
+    is_gt = mask & (x > tau)
+    is_eq = mask & (x == tau) & (x > -1e30)
+    eq_rank = eq_off + tl.cumsum(is_eq.to(tl.int32), axis=0)
+    filtered_keep = is_gt | (is_eq & (eq_rank <= keep_eq_total))
+    pass_keep = tl.where(all_masked, False, tl.where(use_all, mask & (x > -1e30), filtered_keep))
+    m_ref = tl.where(use_all | (m <= -1e30), 0.0, m)
 
     # Deterministic Philox per-(row, token_id) independent of chunking
     u = tl.rand(seed, row * V + offs)

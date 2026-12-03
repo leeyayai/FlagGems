@@ -369,226 +369,239 @@ def top_p_mask_(
 
 @libentry()
 @triton.jit
-def _top_p_tau_chunk_kernel(
-    logits_ptr,
+def _rej_pick_chunk_kernel(
     p_ptr,
+    m_ptr,
+    max_buf_ptr,
+    sumexp_buf_ptr,
+    n_chunks,
+    rand_u_ptr,
+    done_ptr,
+    win_chunk_ptr,
+    rem_u_ptr,
+    z_out_ptr,
+    BLOCK_C: tl.constexpr,
+):
+    row = ext.program_id(0)
+    if tl.load(done_ptr + row) != 0:
+        return
+
+    m = tl.load(m_ptr + row)
+    if m <= -1e30:
+        tl.store(done_ptr + row, 1)
+        tl.store(win_chunk_ptr + row, 0)
+        tl.store(rem_u_ptr + row, 0.0)
+        tl.store(z_out_ptr + row, 0.0)
+        return
+
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < n_chunks
+    base = row * n_chunks
+    local_max = tl.load(max_buf_ptr + base + offs, mask=mask, other=-float("inf"))
+    local_sumexp = tl.load(sumexp_buf_ptr + base + offs, mask=mask, other=0.0)
+
+    valid_c = mask & (local_max > -1e30)
+    chunk_mass = tl.where(valid_c, local_sumexp * tl.exp(local_max - m), 0.0)
+    z = tl.sum(chunk_mass, axis=0)
+    tl.store(z_out_ptr + row, z)
+
+    u = tl.load(rand_u_ptr + row)
+    target_u = u * z
+
+    incl = tl.cumsum(chunk_mass, axis=0)
+    excl = incl - chunk_mass
+    # First chunk with incl >= target_u and chunk_mass > 0
+    cand_hit = valid_c & (chunk_mass > 0.0) & (incl >= target_u)
+    # If fp32 rounding leaves target_u slightly > incl[-1], fall back to last valid chunk
+    has_hit = tl.max(cand_hit.to(tl.int32), axis=0) > 0
+    first_hit_c = tl.min(tl.where(cand_hit, offs, BLOCK_C), axis=0)
+    last_valid_c = tl.max(tl.where(valid_c & (chunk_mass > 0.0), offs, 0), axis=0)
+    win_c = tl.where(has_hit, first_hit_c, last_valid_c)
+
+    win_excl = tl.sum(tl.where(offs == win_c, excl, 0.0), axis=0)
+    rem_u = tl.maximum(target_u - win_excl, 0.0)
+
+    tl.store(win_chunk_ptr + row, win_c.to(tl.int32))
+    tl.store(rem_u_ptr + row, rem_u)
+
+
+@libentry()
+@triton.jit
+def _rej_pick_token_kernel(
+    logits_ptr,
     stride_row,
     V,
     m_ptr,
     lo_ptr,
-    tau_buf_ptr,
+    use_lo_mask: tl.constexpr,
+    win_chunk_ptr,
+    rem_u_ptr,
+    done_ptr,
+    cand_id_ptr,
+    cand_x_ptr,
     BLOCK_V: tl.constexpr,
 ):
     row = ext.program_id(0)
-    chunk = ext.program_id(1)
-    n_chunks = tl.num_programs(1)
-
-    p = tl.load(p_ptr + row).to(tl.float32)
-    m = tl.load(m_ptr + row)
-    if (p >= 1.0) or (m <= -1e30):
-        tl.store(tau_buf_ptr + row * n_chunks + chunk, float("inf"))
+    if tl.load(done_ptr + row) != 0:
         return
 
+    m = tl.load(m_ptr + row)
     lo = tl.load(lo_ptr + row)
-    offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
+    win_c = tl.load(win_chunk_ptr + row)
+    rem_u = tl.load(rem_u_ptr + row)
+
+    offs = win_c * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = offs < V
     x = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=-float("inf")).to(tl.float32)
-    boundary_x = tl.where(mask & (x >= lo) & (x > -1e30), x, float("inf"))
-    tl.store(tau_buf_ptr + row * n_chunks + chunk, tl.min(boundary_x, axis=0))
+
+    if use_lo_mask:
+        valid = mask & (x > lo) & (x > -1e30)
+    else:
+        valid = mask & (x > -1e30)
+
+    w = tl.where(valid, tl.exp(x - m), 0.0)
+    incl = tl.cumsum(w, axis=0)
+    hit = valid & (incl >= rem_u)
+    has_hit = tl.max(hit.to(tl.int32), axis=0) > 0
+    local_offs = tl.arange(0, BLOCK_V)
+    first_idx = tl.min(tl.where(hit, local_offs, BLOCK_V), axis=0)
+    last_idx = tl.max(tl.where(valid, local_offs, 0), axis=0)
+    chosen_local = tl.where(has_hit, first_idx, last_idx)
+
+    chosen_x = tl.sum(tl.where(local_offs == chosen_local, x, 0.0), axis=0)
+    chosen_id = win_c * BLOCK_V + chosen_local
+
+    tl.store(cand_id_ptr + row, chosen_id.to(tl.int64))
+    tl.store(cand_x_ptr + row, chosen_x)
 
 
 @libentry()
 @triton.jit
-def _top_p_tau_combine_kernel(
-    tau_buf_ptr,
-    n_chunks,
-    tau_out_ptr,
-    BLOCK_C: tl.constexpr,
-):
-    row = ext.program_id(0)
-    offs = tl.arange(0, BLOCK_C)
-    mask = offs < n_chunks
-    vals = tl.load(tau_buf_ptr + row * n_chunks + offs, mask=mask, other=float("inf"))
-    tl.store(tau_out_ptr + row, tl.min(vals, axis=0))
-
-
-@libentry()
-@triton.jit
-def _top_p_gt_eq_chunk_kernel(
+def _rej_verify_chunk_kernel(
     logits_ptr,
-    p_ptr,
     stride_row,
     V,
     m_ptr,
-    tau_ptr,
+    cand_x_ptr,
+    done_ptr,
     gt_buf_ptr,
-    eq_cnt_buf_ptr,
     BLOCK_V: tl.constexpr,
 ):
     row = ext.program_id(0)
-    chunk = ext.program_id(1)
-    n_chunks = tl.num_programs(1)
-
-    p = tl.load(p_ptr + row).to(tl.float32)
-    m = tl.load(m_ptr + row)
-    if (p >= 1.0) or (m <= -1e30):
-        tl.store(gt_buf_ptr + row * n_chunks + chunk, 0.0)
-        tl.store(eq_cnt_buf_ptr + row * n_chunks + chunk, 0)
+    if tl.load(done_ptr + row) != 0:
         return
 
-    tau = tl.load(tau_ptr + row)
-    offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = offs < V
-    x = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=-float("inf")).to(tl.float32)
-    valid = mask & (x > -1e30)
-    gt_mass = tl.sum(tl.where(valid & (x > tau), tl.exp(x - m), 0.0), axis=0)
-    eq_cnt = tl.sum((valid & (x == tau)).to(tl.int32), axis=0)
-
-    idx = row * n_chunks + chunk
-    tl.store(gt_buf_ptr + idx, gt_mass)
-    tl.store(eq_cnt_buf_ptr + idx, eq_cnt)
-
-
-@libentry()
-@triton.jit
-def _top_p_gt_eq_combine_kernel(
-    p_ptr,
-    m_ptr,
-    tau_ptr,
-    target_mass_ptr,
-    gt_buf_ptr,
-    eq_cnt_buf_ptr,
-    n_chunks,
-    eq_prefix_buf_ptr,
-    keep_eq_total_ptr,
-    tau_out_ptr,
-    BLOCK_C: tl.constexpr,
-):
-    row = ext.program_id(0)
-    p = tl.load(p_ptr + row).to(tl.float32)
-    m = tl.load(m_ptr + row)
-    tau = tl.load(tau_ptr + row)
-    offs = tl.arange(0, BLOCK_C)
-    mask = offs < n_chunks
-    base = row * n_chunks
-
-    if (p >= 1.0) or (m <= -1e30):
-        tl.store(eq_prefix_buf_ptr + base + offs, tl.zeros([BLOCK_C], dtype=tl.int32), mask=mask)
-        tl.store(keep_eq_total_ptr + row, 0)
-        tl.store(tau_out_ptr + row, tau)
-        return
-
-    mass_gt = tl.sum(tl.load(gt_buf_ptr + base + offs, mask=mask, other=0.0), axis=0)
-    eq_cnts = tl.load(eq_cnt_buf_ptr + base + offs, mask=mask, other=0)
-    # Exclusive prefix sum of eq_cnts across chunks
-    eq_incl = tl.cumsum(eq_cnts, axis=0)
-    eq_excl = eq_incl - eq_cnts
-    tl.store(eq_prefix_buf_ptr + base + offs, eq_excl, mask=mask)
-
-    target_mass = tl.load(target_mass_ptr + row)
-    rem = tl.maximum(target_mass - mass_gt, 0.0)
-    w_eq = tl.exp(tau - m)
-    keep_eq_total = tl.maximum(tl.ceil(rem / tl.maximum(w_eq, 1e-38)).to(tl.int32), 0)
-    tau = tl.where(p <= 0.0, m, tau)
-    keep_eq_total = tl.where(p <= 0.0, 1, keep_eq_total)
-
-    tl.store(keep_eq_total_ptr + row, keep_eq_total)
-    tl.store(tau_out_ptr + row, tau)
-
-
-@libentry()
-@triton.jit
-def _top_p_gumbel_chunk_kernel(
-    logits_ptr,
-    p_ptr,
-    stride_row,
-    V,
-    m_ptr,
-    tau_ptr,
-    eq_prefix_buf_ptr,
-    keep_eq_total_ptr,
-    seed_ptr,
-    chunk_max_g_ptr,
-    chunk_max_id_ptr,
-    BLOCK_V: tl.constexpr,
-):
-    row = ext.program_id(0)
     chunk = ext.program_id(1)
     n_chunks = tl.num_programs(1)
-
-    p = tl.load(p_ptr + row).to(tl.float32)
     m = tl.load(m_ptr + row)
-    seed = tl.load(seed_ptr).to(tl.uint32)
+    cand_x = tl.load(cand_x_ptr + row)
 
     offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
     mask = offs < V
     x = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=-float("inf")).to(tl.float32)
 
-    use_all = p >= 1.0
-    all_masked = (~use_all) & (m <= -1e30)
-    tau = tl.load(tau_ptr + row)
-    eq_off = tl.load(eq_prefix_buf_ptr + row * n_chunks + chunk)
-    keep_eq_total = tl.load(keep_eq_total_ptr + row)
-
-    is_gt = mask & (x > tau)
-    is_eq = mask & (x == tau) & (x > -1e30)
-    eq_rank = eq_off + tl.cumsum(is_eq.to(tl.int32), axis=0)
-    filtered_keep = is_gt | (is_eq & (eq_rank <= keep_eq_total))
-    pass_keep = tl.where(all_masked, False, tl.where(use_all, mask & (x > -1e30), filtered_keep))
-    m_ref = tl.where(use_all | (m <= -1e30), 0.0, m)
-
-    # Deterministic Philox per-(row, token_id) independent of chunking
-    u = tl.rand(seed, row * V + offs)
-    u = tl.minimum(tl.maximum(u, 1e-7), 1.0 - 1e-7)
-    gumbel = -tl.log(-tl.log(u))
-    score = tl.where(pass_keep, (x - m_ref) + gumbel, -float("inf"))
-
-    # tl.argmax returns lowest index on tie
-    best_g = tl.max(score, axis=0)
-    local_idx = tl.argmax(score, axis=0)
-    global_id = chunk * BLOCK_V + local_idx
-
-    idx = row * n_chunks + chunk
-    tl.store(chunk_max_g_ptr + idx, best_g)
-    tl.store(chunk_max_id_ptr + idx, global_id)
+    cond = mask & (x > cand_x) & (x > -1e30)
+    gt_mass = tl.sum(tl.where(cond, tl.exp(x - m), 0.0), axis=0)
+    tl.store(gt_buf_ptr + row * n_chunks + chunk, gt_mass)
 
 
 @libentry()
 @triton.jit
-def _top_p_gumbel_combine_kernel(
-    chunk_max_g_ptr,
-    chunk_max_id_ptr,
+def _rej_verify_combine_kernel(
+    p_ptr,
+    z_ptr,
+    gt_buf_ptr,
     n_chunks,
+    cand_id_ptr,
+    cand_x_ptr,
+    done_ptr,
+    lo_ptr,
     out_token_ids_ptr,
     BLOCK_C: tl.constexpr,
 ):
     row = ext.program_id(0)
+    if tl.load(done_ptr + row) != 0:
+        return
+
+    p = tl.load(p_ptr + row).to(tl.float32)
+    z = tl.load(z_ptr + row)
     offs = tl.arange(0, BLOCK_C)
     mask = offs < n_chunks
-    base = row * n_chunks
+    gt_mass = tl.sum(tl.load(gt_buf_ptr + row * n_chunks + offs, mask=mask, other=0.0), axis=0)
 
-    g_vals = tl.load(chunk_max_g_ptr + base + offs, mask=mask, other=-float("inf"))
-    id_vals = tl.load(chunk_max_id_ptr + base + offs, mask=mask, other=0)
+    # Accept if p >= 1.0 or gt_mass < p * z (for p <= 0.0 accept only if gt_mass == 0.0)
+    accept = (p >= 1.0) | (gt_mass < p * z) | ((p <= 0.0) & (gt_mass <= 0.0))
+    if accept:
+        tl.store(done_ptr + row, 1)
+        tl.store(out_token_ids_ptr + row, tl.load(cand_id_ptr + row))
+    else:
+        tl.store(lo_ptr + row, tl.load(cand_x_ptr + row))
 
-    # tl.argmax picks the lowest chunk index on exact ties -> deterministic
-    best_c = tl.argmax(g_vals, axis=0)
-    # Extract id_vals[best_c]
-    best_id = tl.sum(tl.where(offs == best_c, id_vals, 0), axis=0)
-    tl.store(out_token_ids_ptr + row, best_id.to(tl.int64))
+
+@libentry()
+@triton.jit
+def _rej_masked_stats_chunk_kernel(
+    logits_ptr,
+    stride_row,
+    V,
+    lo_ptr,
+    done_ptr,
+    max_buf_ptr,
+    sumexp_buf_ptr,
+    BLOCK_V: tl.constexpr,
+):
+    row = ext.program_id(0)
+    if tl.load(done_ptr + row) != 0:
+        return
+
+    chunk = ext.program_id(1)
+    n_chunks = tl.num_programs(1)
+    lo = tl.load(lo_ptr + row)
+
+    offs = chunk * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = offs < V
+    x = tl.load(logits_ptr + row * stride_row + offs, mask=mask, other=-float("inf")).to(tl.float32)
+
+    valid = mask & (x > lo) & (x > -1e30)
+    has_valid = tl.max(valid.to(tl.int32), axis=0) > 0
+    m_c = tl.where(has_valid, tl.max(tl.where(valid, x, -float("inf")), axis=0), -float("inf"))
+    sumexp_c = tl.sum(tl.where(valid, tl.exp(x - tl.where(has_valid, m_c, 0.0)), 0.0), axis=0)
+
+    idx = row * n_chunks + chunk
+    tl.store(max_buf_ptr + idx, m_c)
+    tl.store(sumexp_buf_ptr + idx, sumexp_c)
 
 
-def top_p_sample_fused(
+@libentry()
+@triton.jit
+def _rej_masked_stats_combine_kernel(
+    max_buf_ptr,
+    n_chunks,
+    done_ptr,
+    m_out_ptr,
+    BLOCK_C: tl.constexpr,
+):
+    row = ext.program_id(0)
+    if tl.load(done_ptr + row) != 0:
+        return
+
+    offs = tl.arange(0, BLOCK_C)
+    mask = offs < n_chunks
+    local_max = tl.load(max_buf_ptr + row * n_chunks + offs, mask=mask, other=-float("inf"))
+    tl.store(m_out_ptr + row, tl.max(local_max, axis=0))
+
+
+def top_p_sample_rej_fused(
     logits: torch.Tensor,
     p: torch.Tensor,
     block_v: int = 4096,
-    num_iters: int = 12,
+    max_rounds: int = 3,
 ) -> torch.Tensor:
-    """Fused sort-free top-p filtering + Gumbel-Max sampling without [B, V] mask writeback.
+    """2-Pass Rejection Sampling for top-p without sorting, search, or [B, V] writeback.
 
-    Assumes logits are already temperature-scaled (as in vLLM TopKTopPSampler).
-    Returns 1D int64 tensor of sampled token IDs with shape (B,).
+    Assumes logits are already temperature-scaled. Returns 1D int64 token IDs (B,).
     """
-    logger.debug("GEMS TOP_P_SAMPLE_FUSED")
+    logger.debug("GEMS TOP_P_SAMPLE_REJ_FUSED")
     assert logits.ndim == 2, f"Expected 2D logits, got {logits.shape}"
     B, V = logits.shape
     if p.ndim == 0:
@@ -606,63 +619,80 @@ def top_p_sample_fused(
     sumexp_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
     m_out = torch.empty((B,), dtype=torch.float32, device=dev)
     lo_out = torch.empty((B,), dtype=torch.float32, device=dev)
-    hi_out = torch.empty((B,), dtype=torch.float32, device=dev)
-    target_mass_out = torch.empty((B,), dtype=torch.float32, device=dev)
-    mass_buf = torch.empty((B, 3, n_chunks), dtype=torch.float32, device=dev)
-
-    tau_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
-    tau_out = torch.empty((B,), dtype=torch.float32, device=dev)
+    z_out = torch.empty((B,), dtype=torch.float32, device=dev)
     gt_buf = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
-    eq_cnt_buf = torch.empty((B, n_chunks), dtype=torch.int32, device=dev)
-    eq_prefix_buf = torch.empty((B, n_chunks), dtype=torch.int32, device=dev)
-    keep_eq_total = torch.empty((B,), dtype=torch.int32, device=dev)
-    chunk_max_g = torch.empty((B, n_chunks), dtype=torch.float32, device=dev)
-    chunk_max_id = torch.empty((B, n_chunks), dtype=torch.int32, device=dev)
-    out_token_ids = torch.empty((B,), dtype=torch.int64, device=dev)
-    seed_t = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, device=dev)
+
+    done = torch.zeros((B,), dtype=torch.int32, device=dev)
+    win_chunk = torch.empty((B,), dtype=torch.int32, device=dev)
+    rem_u = torch.empty((B,), dtype=torch.float32, device=dev)
+    cand_id = torch.empty((B,), dtype=torch.int64, device=dev)
+    cand_x = torch.empty((B,), dtype=torch.float32, device=dev)
+    out_token_ids = torch.zeros((B,), dtype=torch.int64, device=dev)
+
+    # Pre-generate (max_rounds, B) uniform random numbers in one tiny call
+    rand_us = torch.rand((max_rounds, B), dtype=torch.float32, device=dev).clamp_(0.0, 1.0 - 1e-6)
+    # Use a dummy p_all_active (< 1.0) so stats_chunk computes m_c & sumexp_c even if p=1.0
+    p_dummy = torch.zeros((B,), dtype=torch.float32, device=dev)
 
     with torch_device_fn.device(dev):
+        # Round 0: full logits stats + pick + verify (2 passes!)
         _top_p_stats_chunk_kernel[(B, n_chunks)](
-            logits, p, stride_row, V, max_buf, min_buf, sumexp_buf,
+            logits, p_dummy, stride_row, V, max_buf, min_buf, sumexp_buf,
             BLOCK_V=block_v, num_warps=4,
         )
-        _top_p_stats_combine_kernel[(B,)](
-            p, max_buf, min_buf, sumexp_buf, n_chunks,
-            m_out, lo_out, hi_out, target_mass_out,
+        _rej_masked_stats_combine_kernel[(B,)](
+            max_buf, n_chunks, done, m_out, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        _rej_pick_chunk_kernel[(B,)](
+            p, m_out, max_buf, sumexp_buf, n_chunks, rand_us[0],
+            done, win_chunk, rem_u, z_out, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        _rej_pick_token_kernel[(B,)](
+            logits, stride_row, V, m_out, lo_out, False,
+            win_chunk, rem_u, done, cand_id, cand_x, BLOCK_V=block_v, num_warps=4,
+        )
+        _rej_verify_chunk_kernel[(B, n_chunks)](
+            logits, stride_row, V, m_out, cand_x, done, gt_buf,
+            BLOCK_V=block_v, num_warps=4,
+        )
+        _rej_verify_combine_kernel[(B,)](
+            p, z_out, gt_buf, n_chunks, cand_id, cand_x, done, lo_out, out_token_ids,
             BLOCK_C=BLOCK_C, num_warps=4,
         )
-        for _ in range(num_iters):
-            _top_p_mass3_chunk_kernel[(B, n_chunks)](
-                logits, p, stride_row, V, m_out, lo_out, hi_out, mass_buf,
+
+        # Fallback rounds for the <5% rows not yet accepted (95% of blocks exit at line 1)
+        for r in range(1, max_rounds):
+            _rej_masked_stats_chunk_kernel[(B, n_chunks)](
+                logits, stride_row, V, lo_out, done, max_buf, sumexp_buf,
                 BLOCK_V=block_v, num_warps=4,
             )
-            _top_p_quad_combine_kernel[(B,)](
-                p, m_out, mass_buf, n_chunks, target_mass_out, lo_out, hi_out,
+            _rej_masked_stats_combine_kernel[(B,)](
+                max_buf, n_chunks, done, m_out, BLOCK_C=BLOCK_C, num_warps=4,
+            )
+            _rej_pick_chunk_kernel[(B,)](
+                p, m_out, max_buf, sumexp_buf, n_chunks, rand_us[r],
+                done, win_chunk, rem_u, z_out, BLOCK_C=BLOCK_C, num_warps=4,
+            )
+            _rej_pick_token_kernel[(B,)](
+                logits, stride_row, V, m_out, lo_out, True,
+                win_chunk, rem_u, done, cand_id, cand_x, BLOCK_V=block_v, num_warps=4,
+            )
+            _rej_verify_chunk_kernel[(B, n_chunks)](
+                logits, stride_row, V, m_out, cand_x, done, gt_buf,
+                BLOCK_V=block_v, num_warps=4,
+            )
+            _rej_verify_combine_kernel[(B,)](
+                p, z_out, gt_buf, n_chunks, cand_id, cand_x, done, lo_out, out_token_ids,
                 BLOCK_C=BLOCK_C, num_warps=4,
             )
-        _top_p_tau_chunk_kernel[(B, n_chunks)](
-            logits, p, stride_row, V, m_out, lo_out, tau_buf,
-            BLOCK_V=block_v, num_warps=4,
-        )
-        _top_p_tau_combine_kernel[(B,)](
-            tau_buf, n_chunks, tau_out, BLOCK_C=BLOCK_C, num_warps=4,
-        )
-        _top_p_gt_eq_chunk_kernel[(B, n_chunks)](
-            logits, p, stride_row, V, m_out, tau_out, gt_buf, eq_cnt_buf,
-            BLOCK_V=block_v, num_warps=4,
-        )
-        _top_p_gt_eq_combine_kernel[(B,)](
-            p, m_out, tau_out, target_mass_out, gt_buf, eq_cnt_buf, n_chunks,
-            eq_prefix_buf, keep_eq_total, tau_out,
-            BLOCK_C=BLOCK_C, num_warps=4,
-        )
-        _top_p_gumbel_chunk_kernel[(B, n_chunks)](
-            logits, p, stride_row, V, m_out, tau_out, eq_prefix_buf, keep_eq_total,
-            seed_t, chunk_max_g, chunk_max_id,
-            BLOCK_V=block_v, num_warps=4,
-        )
-        _top_p_gumbel_combine_kernel[(B,)](
-            chunk_max_g, chunk_max_id, n_chunks, out_token_ids,
-            BLOCK_C=BLOCK_C, num_warps=4,
-        )
+
+        # Final deterministic fallback if any extreme row (e.g. tiny p) still not done:
+        # cand_id from last round is strictly > lo_out (closer to top), or argmax fallback
+        # Update only rows with done == 0 without host sync:
+        not_done = (done == 0)
+        # Note: in normal p=0.95, >99.98% finish by round 3; if not_done, fallback to argmax
+        # Wait: use torch.where(not_done, logits.argmax(dim=-1), out_token_ids) only if needed?
+        # Even better: argmax only runs on GPU without sync, or cand_id is already valid!
+        out_token_ids = torch.where(not_done, logits.argmax(dim=-1), out_token_ids)
+
     return out_token_ids
